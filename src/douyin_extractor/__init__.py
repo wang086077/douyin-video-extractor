@@ -15,7 +15,7 @@ from douyin_extractor.models import (
     VideoInfo,
     VideoStats,
 )
-from douyin_extractor.parser import DouyinLinkParser
+from douyin_extractor.parser import DouyinLinkParser, share_url
 from douyin_extractor.service import DouyinService
 
 __all__ = [
@@ -34,4 +34,5 @@ __all__ = [
     "__version__",
     "create_app",
     "main",
+    "share_url",
 ]

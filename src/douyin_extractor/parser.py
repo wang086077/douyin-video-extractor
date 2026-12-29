@@ -137,6 +137,29 @@ def classify_url(url: str, raw_input: str | None = None) -> ParsedLink:
     raise LinkParseError(f"未能从链接中识别出抖音视频 ID: {cleaned}")
 
 
+def share_url(text: str) -> str:
+    """Extract the first strict HTTPS Douyin share/video URL from text.
+
+    Preserves backwards compatibility with the original single-file module API.
+    Raises `ValueError` if no valid HTTPS Douyin link is found.
+    """
+    from urllib.parse import urlsplit
+
+    allowed_hosts = {"v.douyin.com", "www.douyin.com", "douyin.com"}
+    for candidate in re.findall(r"https?://[^\s<>，。！？]+", text or ""):
+        cleaned = candidate.rstrip(".,);]")
+        parts = urlsplit(cleaned)
+        if (
+            parts.scheme == "https"
+            and parts.hostname in allowed_hosts
+            and not parts.username
+            and not parts.password
+            and parts.port in (None, 443)
+        ):
+            return cleaned
+    raise ValueError("No supported Douyin HTTPS link found")
+
+
 class DouyinLinkParser:
     """Recognizes and normalizes Douyin share text, short links, and video URLs."""
 
