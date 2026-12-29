@@ -1,5 +1,7 @@
 import unittest
+
 from douyin_extractor import share_url
+
 
 class Links(unittest.TestCase):
     def test_share(self):

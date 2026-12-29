@@ -1,0 +1,20 @@
+services:
+  douyin-extractor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: douyin-video-extractor
+    restart: unless-stopped
+    ports:
+      - "${DOUYIN_PORT:-8000}:8000"
+    environment:
+      DOUYIN_DOWNLOAD_DIR: /app/downloads
+      DOUYIN_MAX_CONCURRENCY: "${DOUYIN_MAX_CONCURRENCY:-3}"
+      DOUYIN_MAX_RETRIES: "${DOUYIN_MAX_RETRIES:-3}"
+      DOUYIN_RETRY_BACKOFF: "${DOUYIN_RETRY_BACKOFF:-1.5}"
+      DOUYIN_HEADLESS: "${DOUYIN_HEADLESS:-true}"
+      DOUYIN_PROXY: "${DOUYIN_PROXY:-}"
+      DOUYIN_COOKIE: "${DOUYIN_COOKIE:-}"
+    volumes:
+      - ./downloads:/app/downloads
+    shm_size: "1gb"
