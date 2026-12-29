@@ -11,11 +11,14 @@ from collections.abc import Sequence
 from typing import Any
 from urllib.parse import unquote
 
-from douyin_extractor.config import Settings
+import httpx
+
+from douyin_extractor.config import DEFAULT_MOBILE_USER_AGENT, Settings
 from douyin_extractor.exceptions import ExtractionBlockedError, VideoExtractError
 from douyin_extractor.models import (
     AuthorInfo,
     BatchExtractItem,
+    LinkType,
     ParsedLink,
     VideoInfo,
     VideoStats,
@@ -235,6 +238,63 @@ def extract_from_render_data(
     return parse_aweme_detail(aweme, source_url=source_url, fallback_video_id=fallback_video_id)
 
 
+def _parse_router_data_json(html: str) -> Any | None:
+    """Decode `window._ROUTER_DATA` JSON payload from HTML if present."""
+    match = _ROUTER_DATA_RE.search(html)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+
+
+def _find_filter_entry(payload: Any) -> dict[str, Any] | None:
+    """Recursively locate the first filter entry inside Douyin's `filter_list`."""
+    if isinstance(payload, dict):
+        filter_list = payload.get("filter_list")
+        if isinstance(filter_list, list):
+            for entry in filter_list:
+                if isinstance(entry, dict) and (
+                    entry.get("notice") or entry.get("detail_msg") or entry.get("filter_reason")
+                ):
+                    return entry
+        for value in payload.values():
+            found = _find_filter_entry(value)
+            if found is not None:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _find_filter_entry(item)
+            if found is not None:
+                return found
+    return None
+
+
+def extract_filter_reason_from_router_data(html: str) -> str | None:
+    """Extract a human-readable unavailability reason from `_ROUTER_DATA.filter_list`."""
+    data = _parse_router_data_json(html)
+    if data is None:
+        return None
+    entry = _find_filter_entry(data)
+    if not entry:
+        return None
+
+    notice = str(entry.get("notice") or "").strip()
+    detail_msg = str(entry.get("detail_msg") or "").strip()
+    reason_code = str(entry.get("filter_reason") or "").strip()
+
+    parts: list[str] = []
+    if notice:
+        parts.append(notice)
+    if detail_msg and detail_msg != notice:
+        parts.append(detail_msg)
+    message = "：".join(parts) if parts else "视频不可访问"
+    if reason_code:
+        message = f"{message} ({reason_code})"
+    return message
+
+
 def extract_from_router_data(
     html: str,
     *,
@@ -242,12 +302,8 @@ def extract_from_router_data(
     fallback_video_id: str | None = None,
 ) -> VideoInfo | None:
     """Extract `VideoInfo` from `window._ROUTER_DATA` SSR payload if present."""
-    match = _ROUTER_DATA_RE.search(html)
-    if not match:
-        return None
-    try:
-        data = json.loads(match.group(1))
-    except json.JSONDecodeError:
+    data = _parse_router_data_json(html)
+    if data is None:
         return None
     aweme = _find_aweme_dict(data)
     if not aweme:
@@ -290,8 +346,15 @@ def _parse_cookie_string(cookie_header: str) -> list[dict[str, Any]]:
     return cookies
 
 
+_TRANSIENT_NAVIGATION_ERRORS = (
+    "navigating",
+    "execution context was destroyed",
+    "cannot find context",
+)
+
+
 class DouyinExtractor:
-    """Async video extractor powered by Playwright Chromium."""
+    """Async video extractor using mobile share SSR first with Playwright Chromium fallback."""
 
     def __init__(
         self,
@@ -299,6 +362,8 @@ class DouyinExtractor:
         parser: DouyinLinkParser | None = None,
         *,
         detail_wait_timeout: float = 5.0,
+        http_client: httpx.AsyncClient | None = None,
+        use_mobile_share: bool = True,
     ) -> None:
         self.settings = settings or Settings()
         self.parser = parser or DouyinLinkParser(
@@ -306,6 +371,8 @@ class DouyinExtractor:
             user_agent=self.settings.user_agent,
         )
         self.detail_wait_timeout = detail_wait_timeout
+        self._external_http_client = http_client
+        self.use_mobile_share = use_mobile_share
         self._playwright: Any = None
         self._browser: Any = None
         self._lock = asyncio.Lock()
@@ -360,10 +427,119 @@ class DouyinExtractor:
                     await self._playwright.stop()
                 self._playwright = None
 
+    async def _extract_via_mobile_share(self, resolved: ParsedLink) -> VideoInfo | None:
+        """Fast-path SSR extraction via `iesdouyin.com/share/{segment}/{video_id}/`."""
+        if not resolved.video_id:
+            return None
+
+        segment = "note" if resolved.link_type == LinkType.NOTE_URL else "video"
+        share_url = f"https://www.iesdouyin.com/share/{segment}/{resolved.video_id}/"
+        headers = {
+            "User-Agent": DEFAULT_MOBILE_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        if self.settings.cookie:
+            headers["Cookie"] = self.settings.cookie
+
+        timeout = max(5.0, min(self.settings.extract_timeout_ms / 1000.0, 20.0))
+
+        try:
+            if self._external_http_client is not None:
+                response = await self._external_http_client.get(
+                    share_url,
+                    headers=headers,
+                    follow_redirects=True,
+                )
+            else:
+                client_kwargs: dict[str, Any] = {
+                    "timeout": timeout,
+                    "follow_redirects": True,
+                }
+                if self.settings.proxy:
+                    client_kwargs["proxy"] = self.settings.proxy
+                async with httpx.AsyncClient(**client_kwargs) as client:
+                    response = await client.get(share_url, headers=headers)
+        except httpx.HTTPError as exc:
+            logger.debug("Mobile share SSR request failed for %s: %s", share_url, exc)
+            return None
+
+        if response.status_code != 200:
+            logger.debug(
+                "Mobile share SSR returned HTTP %s for %s", response.status_code, share_url
+            )
+            return None
+
+        html = response.text
+        try:
+            info = extract_from_router_data(
+                html,
+                source_url=resolved.normalized_url,
+                fallback_video_id=resolved.video_id,
+            )
+        except VideoExtractError as exc:
+            logger.debug("Mobile share _ROUTER_DATA lacked playable stream: %s", exc)
+            info = None
+        if info is not None:
+            return info
+
+        filter_reason = extract_filter_reason_from_router_data(html)
+        if filter_reason:
+            raise VideoExtractError(f"视频不可用 ({resolved.video_id}): {filter_reason}")
+
+        with contextlib.suppress(VideoExtractError):
+            info = extract_from_render_data(
+                html,
+                source_url=resolved.normalized_url,
+                fallback_video_id=resolved.video_id,
+            )
+            if info is not None:
+                return info
+
+        return None
+
+    async def _read_page_snapshot(
+        self,
+        page: Any,
+        *,
+        attempts: int = 3,
+    ) -> tuple[str, str, str]:
+        """Read page HTML/title/URL resiliently across mid-navigation Playwright races."""
+        last_exc: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                html = await page.content()
+                page_title = await page.title()
+                final_url = page.url
+                return html, page_title, final_url
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                is_transient = any(token in msg for token in _TRANSIENT_NAVIGATION_ERRORS)
+                if is_transient and attempt < attempts - 1:
+                    with contextlib.suppress(Exception):
+                        if hasattr(page, "wait_for_load_state"):
+                            await page.wait_for_load_state("domcontentloaded", timeout=3000)
+                    await asyncio.sleep(0.25)
+                    continue
+                raise VideoExtractError(
+                    f"读取抖音页面内容失败 ({getattr(page, 'url', '')}): {exc}"
+                ) from exc
+        raise VideoExtractError(
+            f"读取抖音页面内容失败 ({getattr(page, 'url', '')}): {last_exc}"
+        )
+
     async def extract_from_parsed(self, parsed: ParsedLink) -> VideoInfo:
-        """Extract `VideoInfo` for an already-parsed Douyin link via Playwright."""
+        """Extract `VideoInfo` for an already-parsed Douyin link (mobile SSR first, Playwright fallback)."""
         resolved = await self.parser.resolve_short_url(parsed)
         target_url = resolved.normalized_url
+
+        # Strategy 0: Fast mobile share page SSR (`iesdouyin.com/share/...` + `_ROUTER_DATA`)
+        if self.use_mobile_share and resolved.video_id:
+            mobile_info = await self._extract_via_mobile_share(resolved)
+            if mobile_info is not None:
+                return mobile_info
+
         browser = await self._ensure_browser()
 
         context = await browser.new_context(
@@ -428,9 +604,7 @@ class DouyinExtractor:
                     fallback_video_id=resolved.video_id,
                 )
 
-            html = await page.content()
-            page_title = await page.title()
-            final_url = page.url
+            html, page_title, final_url = await self._read_page_snapshot(page)
 
             # Strategy 2: Embedded SSR data (RENDER_DATA or _ROUTER_DATA)
             for ssr_parser in (extract_from_render_data, extract_from_router_data):
@@ -441,6 +615,12 @@ class DouyinExtractor:
                 )
                 if info is not None:
                     return info
+
+            filter_reason = extract_filter_reason_from_router_data(html)
+            if filter_reason:
+                raise VideoExtractError(
+                    f"视频不可用 ({resolved.video_id or 'unknown'}): {filter_reason}"
+                )
 
             # Check if blocked by CAPTCHA / verification page before DOM fallback
             block_reason = detect_block_reason(html, page_title=page_title, url=final_url)
