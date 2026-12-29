@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>抖音视频提取与下载工具 · Douyin Extractor</title>
+  <meta name="description" content="基于 Python + FastAPI + Playwright 的抖音分享文案解析、视频预览与批量下载管理界面。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="6 4 20 12 6 20 6 4"></polygon>
+          </svg>
+        </span>
+        <div>
+          <h1 class="brand-title">抖音视频提取工坊</h1>
+          <p class="brand-subtitle">分享文案识别 · 高清预览 · 批量下载管理</p>
+        </div>
+      </div>
+
+      <nav class="topbar-actions" aria-label="快捷操作">
+        <span id="sse-status" class="connection-badge" title="实时进度连接状态">
+          <span class="status-dot"></span>
+          <span class="connection-text">实时同步中</span>
+        </span>
+        <a class="btn btn-ghost" href="/docs" target="_blank" rel="noopener">API 文档</a>
+        <button id="open-settings-btn" type="button" class="btn btn-secondary">下载设置</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- 输入与解析面板 -->
+    <section class="card composer-card" aria-labelledby="composer-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="composer-heading" class="section-title">粘贴抖音分享文案或视频链接</h2>
+          <p class="section-desc">支持 App 分享口令、<code>v.douyin.com</code> 短链接、网页视频链接与多行批量粘贴</p>
+        </div>
+        <div id="detected-badge" class="detected-badge" aria-live="polite">待输入链接</div>
+      </div>
+
+      <div class="composer-body">
+        <label for="link-input" class="sr-only">抖音链接输入框</label>
+        <textarea
+          id="link-input"
+          class="link-textarea"
+          rows="4"
+          placeholder="例如：4.82 复制打开抖音，看看【作者的作品】精彩瞬间 https://v.douyin.com/iRNBho6u/&#10;支持一次粘贴多条链接或分享文案，每行一条即可批量解析或下载..."
+        ></textarea>
+
+        <div class="composer-toolbar">
+          <div class="composer-options">
+            <label class="checkbox-label">
+              <input id="opt-cover" type="checkbox" />
+              <span>同时保存封面图</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="opt-metadata" type="checkbox" />
+              <span>保存元数据 JSON</span>
+            </label>
+          </div>
+
+          <div class="composer-buttons">
+            <button id="clear-input-btn" type="button" class="btn btn-ghost">清空</button>
+            <button id="extract-btn" type="button" class="btn btn-secondary">
+              <span class="btn-label">解析预览</span>
+            </button>
+            <button id="batch-download-btn" type="button" class="btn btn-primary">
+              <span class="btn-label">直接批量下载</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 视频预览区 -->
+    <section id="preview-section" class="section-block hidden" aria-labelledby="preview-heading">
+      <div class="section-bar">
+        <div class="section-bar-left">
+          <h2 id="preview-heading" class="section-title">视频解析预览</h2>
+          <span id="preview-count" class="pill-count">0 个视频</span>
+        </div>
+        <div class="section-bar-right">
+          <button id="clear-preview-btn" type="button" class="btn btn-ghost btn-sm">清空预览</button>
+          <button id="download-all-preview-btn" type="button" class="btn btn-primary btn-sm">全部加入下载</button>
+        </div>
+      </div>
+
+      <div id="preview-grid" class="preview-grid"></div>
+    </section>
+
+    <!-- 下载管理中心 -->
+    <section class="section-block" aria-labelledby="downloads-heading">
+      <div class="section-bar">
+        <div class="section-bar-left">
+          <h2 id="downloads-heading" class="section-title">下载任务管理</h2>
+          <div class="stats-inline" id="task-stats">
+            <span>总计 <strong id="stat-total">0</strong></span>
+            <span>进行中 <strong id="stat-active">0</strong></span>
+            <span>已完成 <strong id="stat-completed">0</strong></span>
+            <span>失败 <strong id="stat-failed">0</strong></span>
+          </div>
+        </div>
+
+        <div class="filter-tabs" role="tablist" aria-label="按任务状态筛选">
+          <button type="button" class="filter-tab active" data-filter="all" role="tab" aria-selected="true">全部</button>
+          <button type="button" class="filter-tab" data-filter="active" role="tab" aria-selected="false">进行中</button>
+          <button type="button" class="filter-tab" data-filter="completed" role="tab" aria-selected="false">已完成</button>
+          <button type="button" class="filter-tab" data-filter="failed" role="tab" aria-selected="false">失败 / 已取消</button>
+        </div>
+      </div>
+
+      <div class="card tasks-card">
+        <div id="tasks-empty" class="empty-state">
+          <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <p class="empty-title">暂无下载任务</p>
+          <p class="empty-hint">在上方粘贴抖音分享文案或视频链接，即可预览并开始批量下载。</p>
+        </div>
+        <ul id="tasks-list" class="tasks-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>Douyin Video Extractor · Python + FastAPI + Playwright</span>
+      <span>仅供个人学习与合规备份，请尊重原创作者版权</span>
+    </div>
+  </footer>
+
+  <!-- 设置弹窗 -->
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-backdrop" data-close-modal="settings-modal"></div>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 id="settings-title" class="modal-title">下载引擎设置</h3>
+        <button type="button" class="icon-btn" data-close-modal="settings-modal" aria-label="关闭">&times;</button>
+      </div>
+      <form id="settings-form" class="modal-body form-stack">
+        <div class="form-field">
+          <label for="setting-dir">本地保存目录</label>
+          <input id="setting-dir" type="text" required />
+          <small>支持绝对路径或相对路径，目录不存在时会自动创建。</small>
+        </div>
+        <div class="form-row">
+          <div class="form-field">
+            <label for="setting-concurrency">最大并发数 (1-20)</label>
+            <input id="setting-concurrency" type="number" min="1" max="20" required />
+          </div>
+          <div class="form-field">
+            <label for="setting-retries">失败重试次数 (0-10)</label>
+            <input id="setting-retries" type="number" min="0" max="10" required />
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="setting-backoff">重试退避基准秒数</label>
+          <input id="setting-backoff" type="number" min="0" max="60" step="0.5" required />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="settings-modal">取消</button>
+          <button type="submit" class="btn btn-primary">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 视频播放弹窗 -->
+  <div id="player-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="player-title">
+    <div class="modal-backdrop" data-close-modal="player-modal"></div>
+    <div class="modal-panel modal-panel-wide">
+      <div class="modal-header">
+        <h3 id="player-title" class="modal-title">视频预览</h3>
+        <button type="button" class="icon-btn" data-close-modal="player-modal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body player-body">
+        <video id="modal-video" class="modal-video" controls playsinline></video>
+        <p id="player-meta" class="player-meta"></p>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
